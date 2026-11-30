@@ -5,8 +5,11 @@ import { LOOT_SPR, drawText, textWidth } from './sprites.js';
 const HEART = [[1, 0], [3, 0], [0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [1, 2], [2, 2], [3, 2], [2, 3]];
 
 export class Particles {
-  constructor() { this.list = []; }
-  add(p) { if (this.list.length < 700) this.list.push(p); }
+  constructor() { this.list = []; this.tap = null; }
+  add(p) {
+    if (this.list.length < 700) this.list.push(p);
+    if (this.tap && this.tap.length < 40) this.tap.push(p); // online: las de la escena también van al invitado
+  }
 
   update(dt, world) {
     const L = this.list;

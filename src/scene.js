@@ -415,6 +415,7 @@ export class Scene {
         sy = snap(a.y - AG_H) - camY + (a.pose === 'weak' ? 6 : 0);
         headY = sy;
       } else {
+        if (!CHAR_PAL[a.id]) continue; // un actor que no es un personaje: mejor no dibujarlo que romper el juego
         // sin jetpack en la intro y hasta que Carlos les da el equipo
         const noJet = this.g.state === 'intro' || this.g.state === 'remoteScene' && !this.g.kitGiven || this.g.state === 'scene' && !this.g.kitGiven;
         const frames = getCharFrames(a.id, noJet ? -1 : 0)[a.facing > 0 ? 'right' : 'left'];

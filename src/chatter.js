@@ -8,6 +8,7 @@ import { clamp } from './util.js';
 const EVERY = 120;     // metros entre charla y charla
 const WRAP = 22;       // letras por renglón en la burbuja
 const CPS = 26;        // letras por segundo al "escribir"
+const APART = 1.25;    // una charla empezada se corta si se alejan un poco más que lo que entra en la pantalla
 
 // 'a' arranca la charla y 'b' contesta ('popi' = habla Popi: esa charla solo sale si Popi está con ustedes).
 // {m} = metros, {a}/{b} = nombres. La fuente pixel no tiene comillas ni paréntesis: mejor no usarlos.
@@ -47,11 +48,14 @@ export class Chatter {
     this.cur = null;
     this.next = EVERY;
     this.idx = 0;
+    this.queued = false;     // quedó una charla pendiente para cuando se vuelvan a encontrar
+    this.remoteState = null; // invitado online: la charla que manda el anfitrión
   }
 
   /** arranca a contar desde la profundidad actual (no repasa las charlas de lo ya cavado) */
   reset(p, idx = this.idx) {
     this.cur = null;
+    this.queued = false;
     this.idx = idx;
     this.next = (Math.floor(Math.max(0, p.depth) / EVERY) + 1) * EVERY;
   }
@@ -66,7 +70,7 @@ export class Chatter {
   /** lo que se manda por la red: quién habla ('h' = el anfitrión, 'g' = el invitado) y cuánto se ve */
   netState(local) {
     const c = this.cur;
-    if (!c) return null;
+    if (!c || c.away) return null;
     const L = c.lines[c.i];
     return { w: L.popi ? 'p' : L.who === local ? 'h' : 'g', r: L.rows, s: Math.floor(c.shown) };
   }
@@ -76,9 +80,15 @@ export class Chatter {
     if (!pair) { this.cur = null; return; }
     const lead = this.g.players[0];
     if (!this.cur) {
-      if (lead.depth < this.next) return;
-      this.next = (Math.floor(lead.depth / EVERY) + 1) * EVERY;
-      const m = Math.floor(lead.depth / EVERY) * EVERY;
+      const late = this.queued;
+      if (lead.depth >= this.next) {
+        this.next = (Math.floor(lead.depth / EVERY) + 1) * EVERY;
+        this.queued = true;
+      }
+      // si están lejos (no se ven en la misma pantalla) no se hablan: la charla espera a que se encuentren bajo tierra
+      if (!this.queued || !this.g.together(1, ...pair) || lead.depth < 20) return;
+      this.queued = false;
+      const m = late ? Math.round(lead.depth / 10) * 10 : Math.floor(lead.depth / EVERY) * EVERY;
       // las charlas donde habla Popi se saltean si no está con ustedes
       let chat = CHATS[this.idx % CHATS.length];
       for (let k = 0; k < CHATS.length && !this.g.popi && chat.some(([w]) => w === 'popi'); k++) chat = CHATS[++this.idx % CHATS.length];
@@ -96,6 +106,9 @@ export class Chatter {
       return;
     }
     const c = this.cur, L = c.lines[c.i];
+    // se alejaron en medio de la charla: queda en pausa, y al volver a encontrarse se repite esa frase
+    if (!this.g.together(c.away ? 1 : APART, ...pair)) { c.away = true; return; }
+    if (c.away) { c.away = false; c.t = 0; c.shown = 0; c.talk = 0; }
     // si Popi se fue (volvió al patio) justo cuando le tocaba hablar, se corta la charla
     if (L.popi && L.who !== this.g.popi) { this.cur = null; return; }
     const total = L.rows.join(' ').length;
@@ -125,7 +138,7 @@ export class Chatter {
       if (!p) return;
     } else {
       const c = this.cur;
-      if (!c || !this.pair()) return;
+      if (!c || c.away || !this.pair()) return;
       const L = c.lines[c.i];
       p = L.who; rows = L.rows; shown = c.shown;
       if (L.popi && p !== g.popi) return;

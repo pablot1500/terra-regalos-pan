@@ -129,6 +129,7 @@ export class Boss {
     this.clearHazards();
     this.t = 0; this.castT = 2.5; this.flash = 0; this.shieldT = 0;
     this.hitAcc = 0; this.allDownT = 0; this.cheerT = 5;
+    this.coolT = 0;
     this.ceilY = FLOOR_Y - BOSS.ceiling;
     this.floorY = FLOOR_Y;
     this.platX0 = PLAT.x0; this.platX1 = PLAT.x1; // en la pelea no se sale de la plataforma
@@ -156,14 +157,28 @@ export class Boss {
   update(dt) {
     this.t += dt;
     if (this.state === 'waiting') {
-      // cuando alguien pisa la plataforma del núcleo, arranca el encuentro
+      if (this.coolT > 0) { this.coolT -= dt; return; } // recién los noqueó: que lleguen a volver a casa
+      // cuando cualquiera de los dos llega a la plataforma del núcleo arranca el encuentro para los dos
       for (const p of this.g.players) {
         if (p.ai) continue;
-        if (p.onGround && !p.dead && Math.abs(p.y + p.h - FLOOR_Y) < 3 && p.cx > ARENA.x0 - 16 && p.cx < ARENA.x1 + 16) { this.startEncounter(p); break; }
+        // también si anda flotando por ahí sin terminar de apoyarse
+        p.arenaT = this.inArena(p) ? (p.arenaT || 0) + dt : 0;
+        if (this.onPlatform(p) || (p.remote && p.atCore && !p.dead) || p.arenaT > 2.5) { p.arenaT = 0; this.startEncounter(p); break; }
       }
       return;
     }
     if (this.state === 'fight') this.updateFight(dt);
+  }
+
+  /** ¿está parado en la plataforma del núcleo? */
+  onPlatform(p) {
+    return p.onGround && !p.dead && Math.abs(p.y + p.h - FLOOR_Y) < 4 && p.cx > PLAT.x0 - 4 && p.cx < PLAT.x1 + 4;
+  }
+
+  /** ¿está en la zona de la plataforma, aunque sea flotando bajito? */
+  inArena(p) {
+    const feet = p.y + p.h;
+    return !p.dead && feet > FLOOR_Y - 70 && feet < FLOOR_Y + 6 && p.cx > PLAT.x0 && p.cx < PLAT.x1;
   }
 
   /** ubica a un jugador (si es el del otro, se lo manda por la red) */
@@ -171,7 +186,7 @@ export class Boss {
     if (p.remote) { this.g.net.send('tp', { cx, fy, f: facing, full }); p.x = cx - p.w / 2; p.y = fy - p.h; p.tx = undefined; return; }
     p.x = cx - p.w / 2; p.y = fy - p.h; p.vx = 0; p.vy = 0; p.peakY = p.y;
     p.facing = facing; p.jetFuel = BOSS.jetTime; p.hovering = false;
-    p.downed = false; p.revive = 0;
+    p.downed = false; p.revive = 0; p.dead = false;
     if (full) p.hp = HP_MAX;
   }
 
@@ -322,8 +337,10 @@ export class Boss {
     if (this.state !== 'fight') return;
     if (online) g.net.send('teamDown'); // online: vuelven los dos
     g.state = 'faint';
-    for (const f of this.fighters()) { f.downed = false; f.revive = 0; f.firing = false; }
+    for (const f of this.fighters()) { f.downed = false; f.revive = 0; f.firing = false; f.atCore = false; }
     p.dead = true;
+    this.coolT = 4;
+    const seq = ++g.faintSeq;
     g.audio.jet(false);
     g.audio.play('faint');
     g.counters.deaths++;
@@ -331,8 +348,9 @@ export class Boss {
     this.releaseBot();
     this.reset();
     g.ui.setBossBar(null);
-    setTimeout(() => g.ui.fade(true), 400);
+    setTimeout(() => { if (seq === g.faintSeq) g.ui.fade(true); }, 400);
     setTimeout(() => {
+      if (seq !== g.faintSeq) return;
       const msg = online
         ? ['¡Se desmayaron!', 'Aguilus los dejó viendo estrellitas.\n\nCuando abrieron los ojos estaban en casa... con una pluma violeta en la almohada.\n\nAguilus los espera abajo de todo, ¡y ya se recuperó!']
         : ['¡Se desmayaron!', 'Aguilus los dejó viendo estrellitas a los dos.\n\nCuando abrieron los ojos estaban en casa. Nadie sabe cómo llegaron... solo había una pluma violeta en la almohada.\n\nAguilus los espera abajo de todo, ¡y ya se recuperó!'];
@@ -1291,10 +1309,19 @@ function magicPoofWait(sc, x, y, dur) {
 
 /** el cartel de un regalo en medio de una escena; espera a que toquen el botón */
 function giftWait(sc, gift) {
-  let done = false;
-  sc.g.ui.giftCb = () => { done = true; };
-  sc.g.ui.showGift(gift);
-  return () => done;
+  const g = sc.g, G = sc.gift = { id: gift.id, ok: false, guestOk: false, since: 0 };
+  g.ui.giftCb = () => {
+    G.ok = true; G.since = sc.t;
+    if (g.net.isHost && !G.guestOk) sc.caption(`Esperando a ${CHARACTERS[g.net.remote.char].name}...`);
+  };
+  g.ui.showGift(gift);
+  // online, los dos ven el regalo y la escena sigue cuando lo cerraron los dos (o si el otro se fue o se colgó)
+  return () => {
+    if (!G.ok || (g.net.isHost && !G.guestOk && sc.t - G.since < 25)) return false;
+    sc.gift = null;
+    sc.caption(null);
+    return true;
+  };
 }
 
 // ------------------------------------------------------------

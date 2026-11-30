@@ -6,10 +6,12 @@
 // lo que hace (dónde está, qué cava, qué compra). Cada uno ve al otro moverse en tiempo real.
 //
 // Funciona entre cualquier dispositivo (compu, celu, tablet) mientras los dos tengan internet.
-import { CHARACTERS, BOSS, HP_MAX } from './config.js';
+import { CHARACTERS, BOSS, GIFTS, HP_MAX } from './config.js';
 import { Player } from './player.js';
 import { Popi } from './popi.js';
 import { Scene, SPEAKERS } from './scene.js';
+import { showCutin, hideCutin, cutinOn } from './cutin.js';
+import { playChestOpen, stopChestOpen, chestState } from './chestopen.js';
 
 const PEER_SRC = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
 const PREFIX = 'cumple-panchita-sala-';
@@ -44,6 +46,8 @@ export class Net {
     this.lastLava = ''; this.lastRecv = 0; this.now = 0;
     this.applying = false;  // aplicando un cavado que vino de la red (no hay que reenviarlo)
     this.sceneOn = false;
+    this.sceneFx = [];      // partículas de la escena para mandarle al invitado
+    this.lastSc = 0;        // invitado: cuándo llegó el último cuadro de la escena
     this.torchVer = 0; this.sentTorchVer = -1;
     this.onStatus = null;   // la UI escucha los cambios de estado
   }
@@ -75,6 +79,8 @@ export class Net {
         if (!this.linked) this.fail('No se pudo crear la sala: ' + (err.type || err.message));
       });
       peer.on('connection', (conn) => {
+        // si el de antes dejó de dar señales (cerró o recargó la página), el que vuelve a entrar ocupa su lugar
+        if (this.conn && this.conn.open && this.now - this.lastRecv > 2.5) { const old = this.conn; this.lost(); try { old.close(); } catch { /* nada */ } }
         if (this.conn && this.conn.open) { conn.on('open', () => { conn.send({ t: 'full' }); setTimeout(() => conn.close(), 300); }); return; }
         this.attach(conn);
       });
@@ -111,9 +117,11 @@ export class Net {
       this.lastRecv = this.now;
       if (this.role === 'guest') conn.send({ t: 'hello', char: this.g.charId });
     });
-    conn.on('data', (m) => { this.lastRecv = this.now; try { this.onData(m); } catch (e) { console.error(e); } });
-    conn.on('close', () => this.lost());
-    conn.on('error', () => this.lost());
+    conn.on('data', (m) => { if (this.conn !== conn) return; this.lastRecv = this.now; try { this.onData(m); } catch (e) { console.error(e); } });
+    // (solo si sigue siendo la conexión en uso: la vieja puede avisar tarde, cuando el otro ya volvió a entrar)
+    const gone = () => { if (this.conn === conn) this.lost(); };
+    conn.on('close', gone);
+    conn.on('error', gone);
   }
 
   fail(msg) {
@@ -185,6 +193,9 @@ export class Net {
       h: p.hurtT > 0 ? 1 : 0, hv: p.hovering ? 1 : 0, hp: Math.round(p.hp),
       fi: p.firing ? 1 : 0, dn: p.downed ? 1 : 0, rv: r1(p.revive || 0), tl: p.tool === 'gun' ? 1 : 0,
       a: p.aim ? [r1(p.aim.x), r1(p.aim.y)] : null,
+      // ocupado con un cartel (cofre, regalo, desmayo), si ya pisó la plataforma de Aguilus, y cuánto ve su pantalla
+      bz: ['cinematic', 'gift', 'faint'].includes(this.g.state) ? 1 : 0,
+      ac: this.g.boss && this.g.boss.onPlatform(p) ? 1 : 0, vw: [this.g.vw, this.g.vh],
       dp: p.digPoint ? [r1(p.digPoint.cx), r1(p.digPoint.cy), p.digPoint.R] : null, pr: r1(p.digProg || 0),
     };
   }
@@ -204,6 +215,7 @@ export class Net {
     if (p.aim) p.lastAim = p.aim;
     p.digPoint = s.dp ? { cx: s.dp[0], cy: s.dp[1], R: s.dp[2] } : null;
     p.digProg = s.pr;
+    p.busy = !!s.bz; p.atCore = !!s.ac; p.view = s.vw || null;
   }
 
   /** el personaje del otro se desliza suave hasta la última posición que llegó */
@@ -231,14 +243,15 @@ export class Net {
     if (!this.linked) return;
     const g = this.g;
     this.sendT -= dt;
+    if (this.remote) this.remote.busyT = this.remote.busy ? (this.remote.busyT || 0) + dt : 0;
     if (this.role === 'host') {
       if (this.sendT <= 0) { this.sendT = SNAP; this.send('s', this.snapshot()); }
       // escenas (charla con Aguilus, final): el invitado las ve igual
       const inScene = g.state === 'scene' && g.scene && !g.scene.done;
       if (inScene) {
         this.sceneT -= dt;
-        if (this.sceneT <= 0) { this.sceneT = SNAP; this.send('sc', this.sceneFrame(g.scene)); }
-      } else if (this.sceneOn) this.send('scEnd');
+        if (this.sceneT <= 0) { this.sceneT = SNAP; this.send('sc', this.sceneFrame(g.scene)); this.sceneFx.length = 0; }
+      } else if (this.sceneOn) { this.send('scEnd'); this.sceneFx.length = 0; }
       this.sceneOn = inScene;
       // la lava: una vez por segundo, si cambió
       this.lavaT -= dt;
@@ -247,7 +260,11 @@ export class Net {
         const L = g.world.exportLava();
         if (L !== this.lastLava) { this.lastLava = L; this.send('lava', { l: L }); }
       }
-    } else if (this.sendT <= 0) {
+      return;
+    }
+    // invitado: si la escena del anfitrión dejó de llegar (se perdió el final), no quedarse trabado mirándola
+    if (g.state === 'remoteScene' && this.now - this.lastSc > 4) this.endRemoteScene();
+    if (this.sendT <= 0) {
       this.sendT = SELF;
       this.send('u', { p: this.playerState(g.players[0]) });
     }
@@ -278,11 +295,11 @@ export class Net {
     const a = B.attack;
     Object.assign(b, {
       fl: r1(B.flash), ph: B.phase, hp: B.hp, sh: r1(B.shieldT),
-      a: a ? { type: a.type, stage: a.stage, t: r1(a.t), wind: a.wind, tx: a.tx, ang: a.ang } : null,
+      a: a ? { type: a.type, stage: a.stage, t: r1(a.t), wind: a.wind, tx: a.tx, ang: a.ang, x: a.x, dir: a.dir } : null,
       r: B.rocks.map((r) => [r1(r.x), r1(r.y), r.k, r1(r.t), r.spin, r.rad, r.state]),
       mi: B.minions.map((m) => [r1(m.x), r1(m.y), m.state, m.facing, r1(m.t), r1(m.rot || 0), m.flash > 0 ? 1 : 0, m.id]),
       fe: B.feathers.map((f) => [r1(f.x), r1(f.y), r1(f.a)]),
-      pi: B.pillars.map((c) => [r1(c.x), r1(c.t)]),
+      pi: B.pillars.map((c) => [r1(c.x), r1(c.t), c.tall ? 1 : 0]),
       w: B.waves.map((w) => [r1(w.x), w.dir]),
       mk: B.marks.map((m) => [r1(m.x), r1(m.t)]),
     });
@@ -290,13 +307,21 @@ export class Net {
   }
 
   sceneFrame(sc) {
-    const g = this.g, L = sc.line;
+    const g = this.g, L = sc.line, sun = document.getElementById('sunset'), core = g.world.chests.find((c) => c.core);
     return {
       st: r1(sc.t),
       a: Object.values(sc.actors).map((a) => ({
         id: a.id, x: r1(a.x), y: r1(a.y), f: a.facing, po: a.pose, fl: a.flying ? 1 : 0, hi: a.hidden ? 1 : 0, tl: a.tool || null, ga: a.gunAng,
         e: a.emote, et: r1(a.emoteT), ph: r1(a.phase), wt: r1(a.walkT), mv: a.target !== null || a.ty !== null ? 1 : 0, fa: a.fallTo !== null ? 1 : 0,
+        k: a.kind || null, al: a.alpha === undefined ? 1 : Math.round(a.alpha * 100) / 100, sh: a.shoes ? 1 : 0,
       })),
+      // lo que no son actores: primer plano, cofre que se abre, cartel del regalo, equipo de Carlos, atardecer,
+      // brillo, arbusto que se mece, el cofre de Aguilus ya abierto, la subida al cielo y las partículas
+      cu: cutinOn(), co: chestState(), gi: sc.gift ? sc.gift.id : 0, kit: sc.kitOpen ? 1 : 0,
+      sun: sun.classList.contains('hidden') ? null : Math.round((+sun.style.opacity || 0) * 100) / 100,
+      shn: sc.shine ? [r1(sc.shine.x), r1(sc.shine.y), r1(sc.shine.t)] : null,
+      bs: g.structs.bushShake || 0, hid: g.popiHiding ? 1 : 0, cc: core && core.opened ? 1 : 0, rise: sc.camRise ? 1 : 0,
+      px: this.sceneFx.map((p) => ({ ...p, x: r1(p.x), y: r1(p.y), vx: r1(p.vx), vy: r1(p.vy), life: r1(p.life), max: r1(p.max) })),
       fe: sc.feathers.map((f) => ({ x: r1(f.x), y: r1(f.y), t: r1(f.t), landed: f.landed })),
       fb: sc.flashback ? 1 : 0,
       l: L ? { w: L.who, x: L.text, s: Math.floor(L.shown) } : null,
@@ -322,6 +347,8 @@ export class Net {
       case 'chest': { const ch = g.world.chests.find((c) => c.id === m.id); if (ch && this.remote) g.openChest(ch, this.remote); return; }
       case 'adv': if (g.state === 'scene' && g.scene) g.scene.advance(); return;
       case 'rv': if (g.players[0].downed) g.players[0].reviveTap(); return;
+      case 'giftOk': if (g.scene && g.scene.gift) g.scene.gift.guestOk = true; return;
+      case 'kitOk': if (g.scene && g.scene.kitOpen) document.getElementById('intro-kit-ok').click(); return;
       case 'skip': if (g.state === 'scene' && g.scene) g.scene.skip(); return;
 
       // ---- los recibe el invitado ----
@@ -336,6 +363,11 @@ export class Net {
       case 'chestOpen': { const ch = g.world.chests.find((c) => c.id === m.id); if (ch && !ch.opened) g.openChest(ch, g.players[0], true); return; }
       case 'tp': return this.teleport(m);
       case 'hurt': { const p = g.players[0]; if (!p.dead && p.hurtT <= 0) { if (m.kx) { p.vx = m.kx; p.vy = Math.min(p.vy, -110); } p.hurt(m.dmg, 'boss'); } return; }
+      case 'eag': {
+        const p = g.players[0], pts = m.q.map(([x, y]) => ({ x, y }));
+        if (pts.some((s) => Math.hypot(s.x - p.cx, s.y - p.cy) < 320)) g.chaseFrom(pts);
+        return;
+      }
       case 'teamDown': return this.teamDown();
       case 'ending': return this.ending();
 
@@ -444,7 +476,7 @@ export class Net {
       return Object.assign(m, { nx: x, ny: y, state, facing, t, rot, flash: fl ? 0.05 : 0, id });
     });
     B.feathers = b.fe.map(([x, y, a]) => ({ x, y, a }));
-    B.pillars = b.pi.map(([x, t]) => ({ x, t }));
+    B.pillars = b.pi.map(([x, t, tall]) => ({ x, t, tall: !!tall }));
     B.waves = b.w.map(([x, dir]) => ({ x, dir }));
     B.marks = b.mk.map(([x, t]) => ({ x, t }));
   }
@@ -452,22 +484,27 @@ export class Net {
   teleport(m) {
     const g = this.g, p = g.players[0];
     p.x = m.cx - p.w / 2; p.y = m.fy - p.h;
-    p.vx = 0; p.vy = 0; p.peakY = p.y; p.hovering = false; p.downed = false; p.revive = 0;
+    p.vx = 0; p.vy = 0; p.peakY = p.y; p.hovering = false; p.downed = false; p.revive = 0; p.dead = false;
     if (m.f) p.facing = m.f;
     if (m.full) p.hp = HP_MAX;
     p.jetFuel = BOSS.jetTime;
+    if (g.scene && g.scene.camRise) return; // el final: la cámara ya está arriba, en el cielo
     g.cam.x = p.cx - g.vw / 2; g.cam.y = p.cy - g.vh / 2;
   }
 
   teamDown() {
     const g = this.g, p = g.players[0];
+    if (g.state === 'remoteScene') this.endRemoteScene();
+    g.closeMenus();
     g.state = 'faint';
+    const seq = ++g.faintSeq;
     p.dead = true; p.downed = false; p.revive = 0;
     g.audio.jet(false);
     g.audio.play('faint');
     g.ui.setBossBar(null);
-    setTimeout(() => g.ui.fade(true), 400);
+    setTimeout(() => { if (seq === g.faintSeq) g.ui.fade(true); }, 400);
     setTimeout(() => {
+      if (seq !== g.faintSeq) return;
       g.ui.showMsg('¡Se desmayaron!', 'Aguilus los dejó viendo estrellitas.\n\nCuando abrieron los ojos estaban en casa... con una pluma violeta en la almohada.\n\nAguilus los espera abajo de todo, ¡y ya se recuperó!', [{
         label: 'Volver a bajar',
         onClick: () => {
@@ -489,8 +526,11 @@ export class Net {
     this.remote = null;
     this.close();
     g.audio.jet(false);
+    g.closeMenus();
+    g.ui.setBossBar(null);
+    // si la escena llegó hasta el cielo, la cámara ya está ahí y se acomoda sola; si se salteó, va directo
     const tc = g.titleCam();
-    g.cam.x = tc.x; g.cam.y = tc.y;
+    if (Math.hypot(tc.x - g.cam.x, tc.y - g.cam.y) > 300) { g.cam.x = tc.x; g.cam.y = tc.y; }
     g.state = 'title';
     g.ui.setPlaying(false);
     g.ui.updateTitle();
@@ -500,9 +540,10 @@ export class Net {
   applySceneFrame(f) {
     const g = this.g;
     let sc = g.scene;
+    this.lastSc = this.now;
     if (g.state !== 'remoteScene' || !sc || !sc.remote) {
-      if (g.state === 'shop') g.ui.show('screen-shop', false);
-      g.ui.show('screen-pause', false);
+      if (sc && sc.remote) this.endRemoteScene();
+      g.closeMenus();
       g.audio.jet(false);
       g.input.releaseLatch();
       g.ui.setPrompt(null);
@@ -517,6 +558,8 @@ export class Net {
       g.scene = sc;
       g.state = 'remoteScene';
       this.cap = undefined; this.fade = undefined;
+      this.seen = {}; // qué carteles de esta escena ya se mostraron
+      g.popiHiding = false;
     }
     sc.t = f.st;
     const actors = {};
@@ -524,11 +567,13 @@ export class Net {
       actors[a.id] = {
         id: a.id, x: a.x, y: a.y, facing: a.f, pose: a.po, flying: !!a.fl, hidden: !!a.hi, emote: a.e, emoteT: a.et,
         phase: a.ph, walkT: a.wt, target: a.mv ? a.x : null, ty: null, fallTo: a.fa ? 1 : null, tool: a.tl, gunAng: a.ga,
+        kind: a.k || undefined, alpha: a.al ?? 1, shoes: !!a.sh,
       };
     }
     sc.actors = actors;
     if (!!f.fb !== sc.flashback) sc.flashback = !!f.fb;
     sc.feathers = f.fe;
+    this.applySceneExtras(f, sc);
     // diálogo
     if (f.l) {
       if (!sc.line || sc.line.who !== f.l.w || sc.line.text !== f.l.x) {
@@ -547,10 +592,44 @@ export class Net {
     this.sceneCam = { x: f.cam[0], y: f.cam[1], z: f.cam[2] };
   }
 
+  /** lo que no son actores ni diálogos (ver `sceneFrame`) */
+  applySceneExtras(f, sc) {
+    const g = this.g, S = this.seen;
+    sc.shine = f.shn ? { x: f.shn[0], y: f.shn[1], t: f.shn[2] } : null;
+    sc.camRise = f.rise ? {} : null; // (la cámara puede subir al cielo y suena la música del menú)
+    g.structs.bushShake = f.bs; g.popiHiding = !!f.hid;
+    if (f.cc) { const core = g.world.chests.find((c) => c.core); if (core) { core.opened = true; core.open = 1; } }
+    for (const p of f.px || []) g.particles.add(p);
+    // primer plano
+    if ((f.cu || null) !== cutinOn()) { if (f.cu) showCutin(f.cu); else hideCutin(); }
+    // el cofre grande que se abre (una vez cada uno)
+    if (f.co && S.chest !== f.co[0]) { S.chest = f.co[0]; playChestOpen(g.audio, null, { empty: !!f.co[1] }); }
+    // el cartel del regalo: cada uno cierra el suyo
+    if (f.gi && S.gift !== f.gi) {
+      S.gift = f.gi;
+      g.ui.giftCb = () => this.send('giftOk');
+      g.ui.showGift(GIFTS.find((gf) => gf.id === f.gi));
+    } else if (!f.gi && S.gift) { S.gift = 0; if (g.ui.giftCb) { g.ui.giftCb = null; g.ui.show('screen-gift', false); } }
+    // el equipo que da Carlos: lo cierra cualquiera de los dos
+    if (!!f.kit !== !!sc.kitOpen) { sc.kitOpen = !!f.kit; g.ui.introKit(sc.kitOpen, () => this.send('kitOk')); }
+    // atardecer del final
+    if (f.sun !== S.sun) {
+      S.sun = f.sun;
+      if (f.sun !== null) document.getElementById('sunset').style.opacity = String(f.sun);
+      g.ui.show('sunset', f.sun !== null);
+    }
+  }
+
   endRemoteScene() {
     const g = this.g, sc = g.scene;
     if (!sc || !sc.remote) return;
     sc.done = true;
+    hideCutin(); stopChestOpen();
+    g.ui.show('sunset', false);
+    g.ui.setFlashback(false);
+    g.ui.introKit(false);
+    if (g.ui.giftCb) { g.ui.giftCb = null; g.ui.show('screen-gift', false); }
+    g.structs.bushShake = 0; g.popiHiding = false;
     window.removeEventListener('keydown', sc.onKey);
     g.scene = null;
     g.ui.introSay(null); g.ui.introCaption(null); g.ui.fade(false);

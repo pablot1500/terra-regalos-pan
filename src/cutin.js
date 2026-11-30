@@ -34,10 +34,14 @@ const KINDS = {
 };
 const cache = {};
 
-let raf = 0;
+let raf = 0, current = null;
+/** el primer plano que se está mostrando (o null) */
+export function cutinOn() { return current; }
 /** muestra un primer plano (kind: 'shoes') hasta hideCutin() */
 export function showCutin(kind) {
   const K = KINDS[kind];
+  if (!K) return;
+  current = kind;
   const root = document.getElementById('cutin');
   const cv = root.querySelector('canvas');
   cv.width = W; cv.height = H;
@@ -77,6 +81,7 @@ export function showCutin(kind) {
 }
 
 export function hideCutin() {
+  current = null;
   cancelAnimationFrame(raf);
   const root = document.getElementById('cutin');
   if (root) root.classList.add('hidden');

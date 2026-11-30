@@ -99,6 +99,7 @@ class Game {
     try { this.duo = localStorage.getItem('terra-regalos-pan:duo') !== '0'; } catch { this.duo = true; }
     this.chatter = new Chatter(this);
     this.net = new Net(this); // jugar online de a dos (net.js)
+    this.faintSeq = 0; // para poder cortar un desmayo a mitad de camino (si arranca una escena online)
     this.savedData = null;
     this.freshGame();
     this.ui = new UI(this);
@@ -133,6 +134,9 @@ class Game {
     this.counters = { tiles: 0, deaths: 0, playTime: 0, best: 0, earned: 0 };
     this.tips = {};
     this.chatter.idx = 0;
+    this.chatter.remoteState = null;
+    this.guestWorld = false; // true: es la partida del anfitrión (no se guarda en este dispositivo)
+    this.eagletsDue = false; // online: acaban de abrir el primer regalo y falta la escena de las aguilitas
     this.inv = { torch: 0 };
     this.torches = [];
     this.popi = null;
@@ -302,6 +306,7 @@ class Game {
 
   /** escena dentro del juego (charla con Aguilus, final): congela el juego y muestra los diálogos */
   startScene(script, { onEnd = null, onSkip = null } = {}) {
+    if (this.net.linked) this.closeMenus(); // la pudo arrancar el otro mientras acá había un menú abierto
     this.state = 'scene';
     this.audio.jet(false);
     this.input.releaseLatch();
@@ -325,6 +330,47 @@ class Game {
         if (this.demo && this.demoAuto && !this.scene) setTimeout(() => { if (this.demo && !this.scene) this.exitDemo(); }, 0);
       },
     });
+  }
+
+  /** online: cierra lo que haya abierto (menús, cartel del regalo, desmayo) porque arranca una escena para los dos */
+  closeMenus() {
+    for (const id of ['screen-shop', 'screen-pause', 'screen-settings', 'screen-controls', 'screen-songs', 'screen-sfx', 'screen-scenes', 'screen-online']) this.ui.show(id, false);
+    if (this.audio.music) this.audio.music.release();
+    if (this.state === 'faint') {
+      // estaba desmayado: se despierta en casa (si la escena es la de Aguilus, después aparece en la plataforma)
+      const p = this.players[0];
+      this.faintSeq++;
+      this.ui.show('screen-msg', false);
+      this.ui.fade(false);
+      p.spawn();
+      p.hp = HP_MAX; p.energy = this.stats.energyMax;
+    }
+    if (this.cine) {
+      const ch = this.cine.ch;
+      this.cine = null;
+      ch.opened = true; ch.open = 1;
+      if (!this.openedGifts.includes(ch.id)) this.openedGifts.push(ch.id);
+      stopChestOpen();
+      this.ui.show('screen-gift', false);
+    }
+  }
+
+  /**
+   * ¿están cerca? (los dos se ven al mismo tiempo en la pantalla de cada uno). Con `m` > 1 la distancia es más amplia.
+   * Online se usa la pantalla más chica de las dos; jugando solo siempre vale el compañero bot.
+   */
+  together(m = 1, a = this.players[0], b = this.net.remote) {
+    if (!a || !b) return true;
+    const view = this.net.remote && this.net.remote.view;
+    const vw = Math.min(this.vw, view ? view[0] : this.vw), vh = Math.min(this.vh, view ? view[1] : this.vh);
+    return Math.abs(a.cx - b.cx) < (vw / 2 - 4) * m && Math.abs(a.cy - b.cy) < (vh / 2 - 8) * m;
+  }
+
+  /** online: una escena con charla entre los dos espera a que estén juntos y a que el otro no esté mirando un cartel */
+  sceneReady() {
+    const r = this.net.remote;
+    if (!this.net.isHost || !r) return true;
+    return !r.dead && this.together() && (!r.busy || r.busyT > 25);
   }
 
   // ------------------------------------------------------------
@@ -509,6 +555,7 @@ class Game {
   /** después del primer regalo: aparecen las aguilitas (escena), y hay que escapar para arriba */
   startEagletScene(p, { immune = false } = {}) {
     this.aguiMet = true;
+    this.eagletsDue = false;
     p.vx = 0; p.vy = 0; p.digging = false; p.hovering = false;
     // bajan una detrás de otra por el túnel que vinieron cavando: el punto libre más alto arriba del personaje
     let top = null;
@@ -524,12 +571,18 @@ class Game {
       onEnd: () => {
         // las mismas aguilitas de la escena salen a perseguir (desde donde quedaron)
         const pts = spots || caves.map((c) => ({ x: c.x, y: c.y }));
-        for (const s of pts) this.eaglets.spawn(s.x, s.y, { nextT: 1.2 + Math.random() * 1.2, immune });
-        this.eaglets.spawnT = EAGLETS.every[0];
-        this.toast(`¡Escapá para arriba! Las aguilitas no suben más arriba de los ${showM(EAGLETS.ceil)} m`, null, 'warn');
+        this.chaseFrom(pts, immune);
+        if (this.net.isHost) this.net.send('eag', { q: pts.map((s) => [Math.round(s.x), Math.round(s.y)]) });
         this.save();
       },
     });
+  }
+
+  /** termina la escena: las aguilitas salen a perseguir desde esos puntos */
+  chaseFrom(pts, immune = false) {
+    for (const s of pts) this.eaglets.spawn(s.x, s.y, { nextT: 1.2 + Math.random() * 1.2, immune });
+    this.eaglets.spawnT = EAGLETS.every[0];
+    this.toast(`¡Escapá para arriba! Las aguilitas no suben más arriba de los ${showM(EAGLETS.ceil)} m`, null, 'warn');
   }
 
   /** la primera vez que ven la lava: se acercan a mirarla y se dan cuenta de que el agua la vuelve piedra */
@@ -622,7 +675,7 @@ class Game {
 
   save() {
     if (this.demo) return; // viendo una escena de prueba: no se toca la partida
-    if (!['play', 'shop', 'paused', 'gift'].includes(this.state) || this.net.isGuest) return;
+    if (!['play', 'shop', 'paused', 'gift'].includes(this.state) || this.net.isGuest || this.guestWorld) return;
     const d = this.serialize();
     this.savedData = d;
     store.save(d);
@@ -752,6 +805,7 @@ class Game {
   /** online: el invitado arma la partida del anfitrión */
   enterGuestGame(w) {
     this.freshGame(w.seed);
+    this.guestWorld = true;
     this.world.importDug(w.dug);
     this.world.importCooled(w.cooled);
     if (w.lava) this.world.importLava(w.lava);
@@ -927,7 +981,7 @@ class Game {
     c.ch.open = 1;
     this.ui.show('screen-pause', false);
     this.state = 'gift';
-    this.openedGifts.push(c.ch.id);
+    if (!this.openedGifts.includes(c.ch.id)) this.openedGifts.push(c.ch.id);
     this.ui.showGift(c.ch.gift);
     this.save();
   }
@@ -951,7 +1005,12 @@ class Game {
     this.cine = null;
     this.save();
     // el primer regalo: ahí nomás aparecen las aguilitas de Aguilus
-    if (ch && ch.gift.id === 1 && !this.aguiMet && !this.net.isGuest) { this.startEagletScene(this.players[0]); return; }
+    if (ch && ch.gift.id === 1 && !this.aguiMet && !this.net.isGuest) {
+      // online: recién cuando el otro también cerró el cartel y están juntos (la arranca el loop del juego)
+      if (this.net.isHost) this.eagletsDue = true;
+      else this.startEagletScene(this.players[0]);
+      return;
+    }
     if (ch && ch.gift.final) {
       const mins = Math.floor(this.counters.playTime / 60);
       this.state = 'paused';
@@ -972,14 +1031,16 @@ class Game {
       return;
     }
     this.state = 'faint';
+    const seq = ++this.faintSeq;
     player.dead = true;
     this.audio.jet(false);
     this.audio.play('faint');
     this.counters.deaths++;
     const lost = this.net.isGuest ? 0 : Math.floor(this.money * DEATH_MONEY_PENALTY);
     for (let i = 0; i < 14; i++) this.particles.add({ x: player.cx, y: player.cy, vx: (Math.random() - 0.5) * 60, vy: -Math.random() * 60, life: 0.8, max: 0.8, color: '#ffffff', star: true, grav: 40 });
-    setTimeout(() => this.ui.fade(true), 400);
+    setTimeout(() => { if (seq === this.faintSeq) this.ui.fade(true); }, 400);
     setTimeout(() => {
+      if (seq !== this.faintSeq) return;
       const title = reason === 'energy' ? '¡Sin energía!' : reason === 'lava' ? '¡Te quemaste!' : reason === 'eaglet' ? '¡Te picotearon!' : '¡Auch!';
       const text = (reason === 'energy'
         ? 'Te quedaste sin energía bajo tierra y te desmayaste.\nAlguien te rescató y te llevó a casa.'
@@ -1036,10 +1097,16 @@ class Game {
     if (dt > 0) {
       const n = Math.max(1, Math.ceil(dt / STEP));
       const h = dt / n;
-      for (let i = 0; i < n; i++) this.update(h);
+      // un error suelto no tiene que congelar el juego: se anota y se sigue en el próximo cuadro
+      try { for (let i = 0; i < n; i++) this.update(h); } catch (e) { this.oops(e); }
     }
-    this.render();
+    try { this.render(); } catch (e) { this.oops(e); }
     requestAnimationFrame((t) => this.frame(t));
+  }
+
+  oops(e) {
+    this.oopsN = (this.oopsN || 0) + 1;
+    if (this.oopsN <= 20) console.error(e);
   }
 
   update(dt) {
@@ -1053,6 +1120,8 @@ class Game {
 
     // online: aunque el anfitrión esté en la pausa o en el Taller, el mundo compartido sigue andando para el otro
     if (this.net.isHost && (this.state === 'paused' || this.state === 'shop')) this.updateShared(dt);
+    // y si justo está desmayado cuando el otro llega a la plataforma de Aguilus, la escena arranca igual para los dos
+    else if (this.net.isHost && this.state === 'faint' && this.boss && this.boss.state === 'waiting') this.boss.update(dt);
 
     if (this.state === 'play') {
       if (inp.pause) this.pause();
@@ -1099,14 +1168,14 @@ class Game {
       if (this.kitGiven && !this.popiMet && !guest && !p.dead && onCantero) this.startPopiScene(p);
       // partidas que ya habían abierto el primer regalo antes de que existieran las aguilitas:
       // aparecen la primera vez que vuelven a bajar de los 300 m
-      else if (!this.aguiMet && this.openedGifts.includes(1) && !guest && !p.dead && p.onGround && p.depth > EAGLETS.from + 2 && !(this.boss && this.boss.fighting)) this.startEagletScene(p);
+      else if (!this.aguiMet && this.openedGifts.includes(1) && !guest && !p.dead && p.onGround && p.depth > EAGLETS.from + (this.eagletsDue ? -4 : 2) && !(this.boss && this.boss.fighting) && this.sceneReady()) this.startEagletScene(p);
       // la primera vez que ven la lava de cerca (parados en el piso): escena
       else if (!this.lavaMet && !guest && !p.dead && p.onGround && p.depth > LAVA.from - 30 && !(this.boss && (this.boss.fighting || this.boss.state === 'scene'))) {
         this.lavaLookT = (this.lavaLookT || 0) - dt;
         if (this.lavaLookT <= 0) {
           this.lavaLookT = 0.4;
           const spot = this.world.lavaNear(p.cx, p.cy, 80);
-          if (spot && p.y < CORE_ROW * TILE) this.startLavaScene(p, spot);
+          if (spot && p.y < CORE_ROW * TILE && this.sceneReady()) this.startLavaScene(p, spot);
         }
       }
       const nearDog = this.popiMet && !this.popi && Math.abs(p.cx - (DOG_POS.x + 10)) < 22 && Math.abs(p.y + p.h - (DOG_POS.y + 14)) < 12;
@@ -1188,7 +1257,11 @@ class Game {
       this.audio.setDepth(0);
       this.scene.update(dt);
     } else if (this.state === 'scene') {
-      if (this.scene) this.scene.update(dt);
+      if (this.scene) {
+        // online: las partículas que larga la escena (humo, chispitas) también se ven en la pantalla del invitado
+        this.particles.tap = this.net.isHost ? this.net.sceneFx : null;
+        try { this.scene.update(dt); } finally { this.particles.tap = null; }
+      }
     } else if (this.state === 'descend') {
       const d = this.descend;
       d.t += dt;
@@ -1220,7 +1293,7 @@ class Game {
     if (this.scene && this.scene.shine) this.lights.push([this.scene.shine.x / TILE, this.scene.shine.y / TILE, 9, 1]);
     if (this.boss && this.boss.fighting) this.lights.push([this.boss.x / TILE, (this.boss.y - 20) / TILE, 6, 0.9]);
     // online: en las escenas que manda el anfitrión, los actores llevan su luz (tu personaje quedó en otro lado)
-    if (this.state === 'remoteScene' && this.scene) for (const ac of Object.values(this.scene.actors)) this.lights.push([ac.x / TILE, (ac.y - 10) / TILE, 6, 0.95]);
+    if ((this.state === 'remoteScene' || (this.state === 'scene' && this.net.linked)) && this.scene) for (const ac of Object.values(this.scene.actors)) this.lights.push([ac.x / TILE, (ac.y - 10) / TILE, 6, 0.95]);
     // las antorchas iluminan según el casco (también las que ya estaban puestas)
     const tr = this.stats.torchR || TORCH.radius, tm = Math.max(0, tr - 12);
     for (const tq of this.torches) {
@@ -1393,8 +1466,11 @@ class Game {
     } else if (this.state === 'remoteScene' && this.net.sceneCam) {
       // online: la escena la maneja el anfitrión; la cámara sigue a la suya
       const c = this.net.sceneCam;
-      this.zoom += (c.z - this.zoom) * Math.min(1, dt * 6);
+      // en un corte (la cámara del anfitrión saltó a otro lado) salta también acá; si no, la sigue suave
+      const far = Math.hypot(c.x - (this.cam.x + vw / this.zoom / 2), c.y - (this.cam.y + vh / this.zoom / 2)) > 240;
+      this.zoom += (c.z - this.zoom) * (far ? 1 : Math.min(1, dt * 10));
       tx = c.x - vw / this.zoom / 2; ty = c.y - vh / this.zoom / 2;
+      if (far) { this.cam.x = tx; this.cam.y = ty; }
     } else if (this.state === 'descend') {
       const d = this.descend, u = clamp(d.t / d.dur, 0, 1);
       const e = u < 0.5 ? 4 * u * u * u : 1 - (-2 * u + 2) ** 3 / 2;
@@ -1415,7 +1491,7 @@ class Game {
       tx = p.cx - vw / 2;
       ty = p.cy - vh / 2;
     }
-    const k = Math.min(1, dt * (sky ? 1.5 : 9));
+    const k = Math.min(1, dt * (sky && this.state !== 'remoteScene' ? 1.5 : 9));
     this.cam.x += (tx - this.cam.x) * k;
     this.cam.y += (ty - this.cam.y) * k;
     const z = this.zoom || 1;

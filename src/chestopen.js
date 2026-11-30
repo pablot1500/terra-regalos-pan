@@ -52,7 +52,7 @@ function rays(x, cx, cy, n, len, a0, alpha, col) {
   x.globalAlpha = 1;
 }
 
-let running = null;
+let running = null, count = 0;
 
 /**
  * Muestra la apertura del cofre y llama a `onReveal` en el momento del destello (para mostrar el cartel detrás).
@@ -151,7 +151,7 @@ export function playChestOpen(audio, onReveal, { empty = false } = {}) {
     raf = requestAnimationFrame(frame);
   };
   raf = requestAnimationFrame(frame);
-  running = { stop };
+  running = { stop, n: ++count, empty };
 }
 
 /** corta la apertura si se está mostrando (por ejemplo, si saltean la escena) */
@@ -159,3 +159,6 @@ export function stopChestOpen() { if (running) running.stop(false); }
 
 /** ¿se está mostrando la apertura? */
 export function chestOpening() { return !!running; }
+
+/** la apertura que se está mostrando: [número, vacío] (para mandársela al invitado online), o null */
+export function chestState() { return running ? [running.n, running.empty ? 1 : 0] : null; }
