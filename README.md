@@ -6,6 +6,8 @@ Un jueguito pixel art para el navegador: dos personajes cavan un pozo en el pati
 
 Funciona en escritorio y en celular (controles táctiles). Por ahora se juega de a uno; el modo online para dos llega después.
 
+Publicado en <https://cumplepanchi2.pages.dev> (Cloudflare Pages). Para publicar lo último que esté commiteado: `npm run publicar`.
+
 ## Cómo correrlo
 
 Necesitás [Node.js](https://nodejs.org) (cualquier versión reciente). No hay dependencias que instalar.

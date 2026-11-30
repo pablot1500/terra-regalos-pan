@@ -5,6 +5,7 @@
   "description": "Juego pixel art de cavar un pozo en el patio para encontrar regalos.",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "publicar": "rm -rf dist && mkdir dist && git archive HEAD index.html styles.css _headers src | tar -x -C dist && npx -y wrangler pages deploy dist --project-name cumplepanchi2 --branch main"
   }
 }

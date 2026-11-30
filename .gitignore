@@ -4,3 +4,5 @@ node_modules/
 .netlify/
 artifact.html
 .env.local
+dist/
+.wrangler/
